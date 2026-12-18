@@ -104,6 +104,15 @@ func (h *Handler) handleScanRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "you may not scan this repository")
 		return
 	}
+	m, err := h.store.GetManifest(req.Repo, req.Digest)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "image not found")
+		return
+	}
+	if !scan.IsImage(m) && !scan.IsIndex(m) {
+		writeError(w, http.StatusBadRequest, "not a container image: only images and indexes can be scanned")
+		return
+	}
 	h.scanner.Enqueue(req.Repo, storage.Digest(req.Digest))
 	w.WriteHeader(http.StatusAccepted)
 }

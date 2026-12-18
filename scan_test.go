@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -79,7 +80,15 @@ func TestScanning(t *testing.T) {
 	if resp.StatusCode != 201 {
 		t.Fatalf("blob: %d", resp.StatusCode)
 	}
-	manifest := []byte(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json","layers":[{"digest":"` + digest(layer) + `","size":16}]}`)
+	cfgBlob := []byte(`{"os":"linux","architecture":"amd64"}`)
+	resp, _ = call("POST", "/v2/team/app/blobs/uploads/", nil, nil)
+	resp, _ = call("PUT", resp.Header.Get("Location")+"?digest="+digest(cfgBlob), cfgBlob, nil)
+	if resp.StatusCode != 201 {
+		t.Fatalf("config blob: %d", resp.StatusCode)
+	}
+	manifest := []byte(fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",`+
+		`"config":{"mediaType":"application/vnd.oci.image.config.v1+json","digest":"%s","size":%d},`+
+		`"layers":[{"digest":"%s","size":16}]}`, digest(cfgBlob), len(cfgBlob), digest(layer)))
 	resp, _ = call("PUT", "/v2/team/app/manifests/1.0", manifest, map[string]string{"Content-Type": "application/vnd.oci.image.manifest.v1+json"})
 	if resp.StatusCode != 201 {
 		t.Fatalf("manifest: %d", resp.StatusCode)
@@ -157,4 +166,77 @@ func setBlock(t *testing.T, url, tok, sev string) {
 		t.Fatalf("set policy: %v %v", err, resp.StatusCode)
 	}
 	resp.Body.Close()
+}
+
+// An OCI artifact (files pushed with ORAS) is not an image: the push must
+// not queue a scan, a manual scan is refused, and the artifact stays pullable.
+func TestScanSkipsArtifacts(t *testing.T) {
+	dir := t.TempDir()
+	trivy := filepath.Join(dir, "trivy")
+	if err := os.WriteFile(trivy, []byte(fakeTrivy), 0755); err != nil {
+		t.Fatal(err)
+	}
+	hash, _ := bcrypt.GenerateFromPassword([]byte("pw"), bcrypt.MinCost)
+	srv, _ := newRegistry(t, func(c *config.Config) {
+		c.AuthEnabled = true
+		c.Users = map[string]string{"alice": string(hash)}
+		c.Admins = []string{"alice"}
+		c.Scan = config.ScanConfig{Enabled: true, Trivy: trivy, OnPush: true, Concurrency: 1,
+			Timeout: time.Minute, CacheDir: filepath.Join(dir, "cache")}
+	})
+	basic := map[string]string{"Authorization": "Basic YWxpY2U6cHc="} // alice:pw
+	upload := func(repo string, data []byte) string {
+		t.Helper()
+		resp := do(t, "POST", srv.URL+"/v2/"+repo+"/blobs/uploads/", nil, basic)
+		resp.Body.Close()
+		resp = do(t, "PUT", srv.URL+resp.Header.Get("Location")+"?digest="+digest(data), data, basic)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("blob: %d", resp.StatusCode)
+		}
+		return digest(data)
+	}
+	apk := upload("team/files", []byte("fake apk bytes"))
+	empty := upload("team/files", []byte("{}"))
+	manifest := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",`+
+		`"artifactType":"application/vnd.android.package-archive",`+
+		`"config":{"mediaType":"application/vnd.oci.empty.v1+json","digest":"%s","size":2},`+
+		`"layers":[{"mediaType":"application/vnd.android.package-archive","digest":"%s","size":14,`+
+		`"annotations":{"org.opencontainers.image.title":"app.apk"}}]}`, empty, apk)
+	hdr := map[string]string{"Authorization": basic["Authorization"], "Content-Type": "application/vnd.oci.image.manifest.v1+json"}
+	resp := do(t, "PUT", srv.URL+"/v2/team/files/manifests/1.0", []byte(manifest), hdr)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("manifest: %d", resp.StatusCode)
+	}
+	md := resp.Header.Get("Docker-Content-Digest")
+
+	// No scan was queued: the summary stays absent.
+	tok := uiLogin(t, srv.URL, "alice", "pw")
+	bearer := map[string]string{"Authorization": "Bearer " + tok}
+	time.Sleep(300 * time.Millisecond)
+	resp = do(t, "GET", srv.URL+"/ui/api/scan?repo=team/files&ref=1.0", nil, bearer)
+	var scan struct {
+		Summary *struct{ Status string }
+	}
+	json.NewDecoder(resp.Body).Decode(&scan)
+	resp.Body.Close()
+	if scan.Summary != nil {
+		t.Errorf("artifact was scanned: %+v", scan.Summary)
+	}
+
+	// A manual scan of the artifact is refused.
+	resp = do(t, "POST", srv.URL+"/ui/api/scan/run", []byte(`{"repo":"team/files","digest":"`+md+`"}`),
+		map[string]string{"Authorization": bearer["Authorization"], "Content-Type": "application/json"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Errorf("manual scan of an artifact: %d want 400", resp.StatusCode)
+	}
+
+	// The artifact itself is pullable.
+	resp = do(t, "GET", srv.URL+"/v2/team/files/manifests/1.0", nil, basic)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Errorf("pull of an artifact: %d want 200", resp.StatusCode)
+	}
 }

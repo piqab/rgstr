@@ -161,6 +161,12 @@ App.addLang('ru', {
   'img.copied': 'Скопировано',
   'img.multi': 'мультиплатформенный индекс',
   'img.expand': 'Нажмите, чтобы развернуть или свернуть',
+  'img.artifact': 'артефакт',
+  'img.files': 'Файлы',
+  'img.fileName': 'Файл',
+  'img.fileType': 'Тип',
+  'img.download': 'Скачать',
+  'img.noFiles': 'В этом артефакте нет файлов.',
 
   // garbage collection
   'nav.gc': 'Сборка мусора',

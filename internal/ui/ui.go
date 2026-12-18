@@ -80,6 +80,7 @@ func (h *Handler) Mount(mux *http.ServeMux) {
 	mux.HandleFunc("/ui/api/tags/delete", h.handleDeleteTags)
 	mux.HandleFunc("/ui/api/images/delete", h.handleDeleteImage)
 	mux.HandleFunc("/ui/api/image", h.handleImage)
+	mux.HandleFunc("/ui/api/file", h.handleFile)
 	mux.HandleFunc("/ui/api/scan", h.handleScan)
 	mux.HandleFunc("/ui/api/scan/run", h.handleScanRun)
 

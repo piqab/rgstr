@@ -2,11 +2,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -291,5 +294,94 @@ func TestUIForcedPasswordChange(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		t.Errorf("registry access with new password: got %d want 200", resp.StatusCode)
+	}
+}
+
+func TestUIArtifactFiles(t *testing.T) {
+	srv := newAuthTestServer(t)
+	r := do(t, "POST", srv.URL+"/ui/api/login", []byte(`{"username":"alice","password":"secret"}`),
+		map[string]string{"Content-Type": "application/json"})
+	var s struct {
+		Token string `json:"token"`
+	}
+	json.NewDecoder(r.Body).Decode(&s)
+	r.Body.Close()
+	bearer := map[string]string{"Authorization": "Bearer " + s.Token}
+
+	upload := func(repo string, data []byte) string {
+		t.Helper()
+		resp := do(t, "POST", srv.URL+"/v2/"+repo+"/blobs/uploads/", nil, bearer)
+		resp.Body.Close()
+		resp = do(t, "PUT", srv.URL+resp.Header.Get("Location")+"?digest="+digest(data), data, bearer)
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("push blob: %d", resp.StatusCode)
+		}
+		return digest(data)
+	}
+	apk := []byte("apk file content")
+	apkDigest := upload("team/files", apk)
+	emptyDigest := upload("team/files", []byte("{}"))
+	manifest := fmt.Sprintf(`{"schemaVersion":2,"mediaType":"application/vnd.oci.image.manifest.v1+json",`+
+		`"config":{"mediaType":"application/vnd.oci.empty.v1+json","digest":"%s","size":2},`+
+		`"layers":[{"mediaType":"application/vnd.android.package-archive","digest":"%s","size":%d,`+
+		`"annotations":{"org.opencontainers.image.title":"app.apk"}}]}`, emptyDigest, apkDigest, len(apk))
+	resp := do(t, "PUT", srv.URL+"/v2/team/files/manifests/1.0", []byte(manifest),
+		map[string]string{"Authorization": bearer["Authorization"], "Content-Type": "application/vnd.oci.image.manifest.v1+json"})
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("push manifest: %d", resp.StatusCode)
+	}
+
+	// The image API describes the artifact and its files.
+	resp = do(t, "GET", srv.URL+"/ui/api/image?repo=team/files&ref=1.0", nil, bearer)
+	var img struct {
+		Artifact bool `json:"artifact"`
+		Image    *struct {
+			Layers []struct{} `json:"layers"`
+		} `json:"image"`
+		Files []struct {
+			Name      string `json:"name"`
+			Digest    string `json:"digest"`
+			Size      int64  `json:"size"`
+			MediaType string `json:"media_type"`
+		} `json:"files"`
+	}
+	json.NewDecoder(resp.Body).Decode(&img)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !img.Artifact || img.Image != nil {
+		t.Fatalf("artifact page: %d artifact=%v image=%v", resp.StatusCode, img.Artifact, img.Image)
+	}
+	if len(img.Files) != 1 || img.Files[0].Name != "app.apk" || img.Files[0].Digest != apkDigest ||
+		img.Files[0].Size != int64(len(apk)) || img.Files[0].MediaType != "application/vnd.android.package-archive" {
+		t.Fatalf("files: %+v", img.Files)
+	}
+
+	// Download: the content and the file name.
+	resp = do(t, "GET", srv.URL+"/ui/api/file?repo=team/files&digest="+apkDigest+"&name=app.apk", nil, bearer)
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !bytes.Equal(body, apk) {
+		t.Fatalf("download: %d body %q", resp.StatusCode, body)
+	}
+	if cd := resp.Header.Get("Content-Disposition"); !strings.Contains(cd, "attachment") || !strings.Contains(cd, "app.apk") {
+		t.Errorf("Content-Disposition: %q", cd)
+	}
+
+	// The requested name is sanitized: no directories, no control characters.
+	resp = do(t, "GET", srv.URL+"/ui/api/file?repo=team/files&digest="+apkDigest+"&name="+url.QueryEscape("../evil\r\n.apk"), nil, bearer)
+	resp.Body.Close()
+	cd := resp.Header.Get("Content-Disposition")
+	if strings.Contains(cd, "..") || strings.Contains(cd, "\r") || strings.Contains(cd, "\n") || !strings.Contains(cd, "evil.apk") {
+		t.Errorf("sanitized Content-Disposition: %q", cd)
+	}
+
+	// Anonymous download is refused; a blob of another repo is invisible.
+	if r := do(t, "GET", srv.URL+"/ui/api/file?repo=team/files&digest="+apkDigest, nil, nil); r.StatusCode != http.StatusUnauthorized {
+		t.Errorf("anonymous download: %d want 401", r.StatusCode)
+	}
+	otherDigest := upload("team/other", []byte("other repo blob"))
+	if r := do(t, "GET", srv.URL+"/ui/api/file?repo=team/files&digest="+otherDigest, nil, bearer); r.StatusCode != http.StatusNotFound {
+		t.Errorf("foreign blob: %d want 404", r.StatusCode)
 	}
 }

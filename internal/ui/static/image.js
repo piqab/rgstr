@@ -25,12 +25,14 @@
     const img = await get(repo, ref);
     const host = App.registryHost();
     const title = byDigest ? `${repo}@${ref.slice(0, 19)}…` : `${repo}:${ref}`;
-    const pullTag = byDigest ? '' : `docker pull ${host}/${repo}:${ref}`;
-    const pullDigest = `docker pull ${host}/${repo}@${img.digest}`;
+    const pull = img.artifact ? 'oras pull' : 'docker pull';
+    const pullTag = byDigest ? '' : `${pull} ${host}/${repo}:${ref}`;
+    const pullDigest = `${pull} ${host}/${repo}@${img.digest}`;
 
     el.innerHTML = `
       <p style="margin-bottom:10px"><a href="#repos">← ${esc(t('nav.repos'))}</a></p>
       <h2 class="page" style="word-break:break-all">${esc(title)}
+        ${img.artifact ? `<span class="badge">${esc(t('img.artifact'))}</span>` : ''}
         ${img.immutable ? `<span class="badge badge-warn">🔒 ${esc(t('repos.immutable'))}</span>` : ''}</h2>
 
       <div class="card">
@@ -65,7 +67,11 @@
       if (step) step.classList.toggle('clamp');
     });
     const vulns = el.querySelector('#img-vulns');
-    if (img.image) {
+    if (img.artifact) {
+      vulns.innerHTML = filesCard(img.files || []);
+      vulns.querySelectorAll('[data-digest]').forEach(b =>
+        b.addEventListener('click', () => downloadFile(repo, b.dataset.digest, b.dataset.name, b)));
+    } else if (img.image) {
       box.innerHTML = details(img.image);
       loadVulns(vulns, repo, img.digest);
     } else if (img.platforms && img.platforms.length) {
@@ -82,6 +88,43 @@
         if (b) show(+b.dataset.i);
       });
       await show(0);
+    }
+  }
+
+  // ── Artifact files ────────────────────────────────────────────────────────
+
+  function filesCard(files) {
+    if (!files.length) return `<p class="muted">${esc(t('img.noFiles'))}</p>`;
+    return `<h3 style="margin-top:0">${esc(t('img.files'))}</h3>
+      <div class="tbl-wrap"><table class="tbl">
+        <tr><th>${esc(t('img.fileName'))}</th><th>${esc(t('img.size'))}</th><th>${esc(t('img.fileType'))}</th><th></th></tr>
+        ${files.map(f => `<tr>
+          <td>${esc(f.name || f.digest.slice(7, 19) + '…')}</td>
+          <td style="white-space:nowrap">${esc(fmtBytes(f.size))}</td>
+          <td class="mono small">${esc(f.media_type || '—')}</td>
+          <td><button class="btn btn-sm" data-digest="${esc(f.digest)}" data-name="${esc(f.name || '')}">${esc(t('img.download'))}</button></td>
+        </tr>`).join('')}
+      </table></div>`;
+  }
+
+  // The session token travels in the Authorization header, so the file is
+  // fetched and saved through an object URL (a plain link would be anonymous).
+  async function downloadFile(repo, digest, name, btn) {
+    btn.disabled = true;
+    try {
+      const headers = App.session.token ? {Authorization: 'Bearer ' + App.session.token} : {};
+      const res = await fetch('/ui/api/file?' + new URLSearchParams({repo, digest, name}), {headers});
+      if (!res.ok) { toast(t('common.failed', {status: res.status})); return; }
+      const url = URL.createObjectURL(await res.blob());
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = name || digest.replace('sha256:', '').slice(0, 12) + '.bin';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    } finally {
+      btn.disabled = false;
     }
   }
 
@@ -244,4 +287,10 @@ App.addLang('en', {
   'img.copied': 'Copied',
   'img.multi': 'multi-platform index',
   'img.expand': 'Click to expand or collapse',
+  'img.artifact': 'artifact',
+  'img.files': 'Files',
+  'img.fileName': 'File',
+  'img.fileType': 'Type',
+  'img.download': 'Download',
+  'img.noFiles': 'This artifact has no files.',
 });

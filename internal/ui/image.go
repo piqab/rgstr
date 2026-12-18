@@ -4,15 +4,18 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"mime"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
 
+	"rgstr/internal/scan"
 	"rgstr/internal/storage"
 )
 
-// imageResponse describes one manifest: an index (platforms) or an image.
+// imageResponse describes one manifest: an index (platforms), an image or
+// an OCI artifact (files pushed with ORAS).
 type imageResponse struct {
 	Repo      string          `json:"repo"`
 	Ref       string          `json:"ref"`
@@ -23,7 +26,18 @@ type imageResponse struct {
 	Immutable bool            `json:"immutable"` // ref is an immutable tag
 	Platforms []platformRef   `json:"platforms,omitempty"`
 	Image     *imageDetails   `json:"image,omitempty"`
+	Artifact  bool            `json:"artifact,omitempty"` // not a container image
+	Files     []fileInfo      `json:"files,omitempty"`    // artifact layers as files
 	Raw       json.RawMessage `json:"manifest"`
+}
+
+// fileInfo is one file of an OCI artifact: a layer, named by its
+// org.opencontainers.image.title annotation (set by ORAS).
+type fileInfo struct {
+	Name      string `json:"name,omitempty"`
+	Digest    string `json:"digest"`
+	Size      int64  `json:"size"`
+	MediaType string `json:"media_type,omitempty"`
 }
 
 type platformRef struct {
@@ -154,9 +168,82 @@ func (h *Handler) handleImage(w http.ResponseWriter, r *http.Request) {
 		}
 	} else {
 		resp.Size = sumSizes(imageBlobs(&doc))
-		resp.Image = h.imageDetails(&doc)
+		if scan.IsImage(m) {
+			resp.Image = h.imageDetails(&doc)
+		} else {
+			resp.Artifact = true
+			resp.Files = artifactFiles(&doc)
+		}
 	}
 	writeJSON(w, http.StatusOK, resp)
+}
+
+// artifactFiles lists an artifact's layers as downloadable files.
+func artifactFiles(doc *manifestDoc) []fileInfo {
+	files := []fileInfo{}
+	for _, l := range doc.Layers {
+		files = append(files, fileInfo{
+			Name:      l.Annotations["org.opencontainers.image.title"],
+			Digest:    string(l.Digest),
+			Size:      l.Size,
+			MediaType: l.MediaType,
+		})
+	}
+	return files
+}
+
+// handleFile downloads a blob of repo as a file (the web UI's artifact
+// download). Query: repo, digest, name (the file name to save as).
+func (h *Handler) handleFile(w http.ResponseWriter, r *http.Request) {
+	if !method(w, r, http.MethodGet) {
+		return
+	}
+	user, ok := h.session(w, r)
+	if !ok {
+		return
+	}
+	q := r.URL.Query()
+	repo, d := q.Get("repo"), storage.Digest(q.Get("digest"))
+	if repo == "" || !d.Valid() || !h.auth.Can(user, repo, "pull") || !h.store.BlobLinked(repo, d) {
+		writeError(w, http.StatusNotFound, "file not found")
+		return
+	}
+	f, err := h.store.OpenBlob(d)
+	if err != nil {
+		if errors.Is(err, storage.ErrBlobNotFound) {
+			writeError(w, http.StatusNotFound, "file not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	defer f.Close()
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", mime.FormatMediaType("attachment", map[string]string{"filename": downloadName(q.Get("name"), d)}))
+	http.ServeContent(w, r, "", f.ModTime, f)
+}
+
+// downloadName sanitizes the requested file name for Content-Disposition;
+// without a usable name the blob is saved as <hex>.bin.
+func downloadName(req string, d storage.Digest) string {
+	name := req
+	if i := strings.LastIndexAny(name, "/\\"); i >= 0 {
+		name = name[i+1:]
+	}
+	name = strings.Map(func(r rune) rune {
+		if r < 0x20 || r == 0x7f || r == '"' || r == '\\' {
+			return -1
+		}
+		return r
+	}, name)
+	name = strings.TrimSpace(name)
+	if name == "" || name == "." || name == ".." {
+		return d.Hex() + ".bin"
+	}
+	if runes := []rune(name); len(runes) > 200 {
+		name = string(runes[:200])
+	}
+	return name
 }
 
 // imageDetails reads an image's config blob and pairs history with layers.

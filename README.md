@@ -17,6 +17,7 @@ Compatible with `docker push` / `docker pull`, `crane`, `skopeo`, `containerd` a
 - **Garbage collection** — periodic cleanup of untagged images, their blobs and stale upload sessions; does not interfere with a push in progress
 - **Bearer token auth** — JWT (HS256) per the Docker auth specification, Basic auth on the token endpoint
 - **Pull-through cache** — projects that cache Docker Hub, GHCR or any registry: no pull limits, faster CI, images available when the upstream is down
+- **OCI artifacts** — APKs, binaries and any files stored next to images (ORAS): tag versions, downloads in the web admin
 - **Vulnerability scanning** — Trivy built in: reports in the web admin, pulls of vulnerable images refused per project
 - **Cluster (HA)** — several processes on S3 and PostgreSQL accept push and pull; the failure of any one of them does not stop the registry
 - **Backups to S3 or a directory** — on a schedule, on a running registry, with rotation and one-command restore
@@ -678,6 +679,67 @@ server = "https://registry-1.docker.io"
   override_path = true
 ```
 
+## Storing files (OCI artifacts)
+
+The registry stores not only images: any file — an APK, a binary, an
+archive, a dataset — can be pushed as an OCI artifact with
+[ORAS](https://oras.land) and versioned with tags like an image. rgstr
+does not check the manifest structure, so artifacts work as they are;
+identical files are stored once, tagged artifacts survive garbage
+collection, and project quotas and access rules apply to them as to
+images.
+
+```bash
+# one-time: install oras (https://oras.land/docs/installation) and sign in
+oras login registry.example.com -u alice        # the same credentials as docker login
+
+# upload: the file becomes a layer, its name is kept in the manifest
+oras push registry.example.com/team/app:1.0.0 app-release.apk:application/vnd.android.package-archive
+
+# several files in one artifact
+oras push registry.example.com/team/tools:1.0 app.apk:application/vnd.android.package-archive tool.bin:application/octet-stream
+
+# download
+oras pull registry.example.com/team/app:1.0.0
+```
+
+The part after `:` is the file's media type; `application/octet-stream`
+fits any binary. Ways to get a file back:
+
+- **CLI** — `oras pull` (above) or a blob request with a token:
+  `curl -H "Authorization: Bearer <token>" -o app.apk
+  https://registry.example.com/v2/team/app/blobs/sha256:<digest>`.
+- **Web admin** — the tag page of an artifact shows a "Files" table with
+  a Download button per file (names come from the
+  `org.opencontainers.image.title` annotation ORAS sets).
+- **Direct link** — in a public repository the blob URL
+  `https://registry.example.com/v2/team/app/blobs/sha256:<digest>` needs
+  no authentication and opens in a browser. The digest is in the raw
+  manifest on the artifact page.
+
+A CI step (GitHub Actions):
+
+```yaml
+- name: Push the APK to rgstr
+  run: |
+    curl -sL https://github.com/oras-project/oras/releases/download/v1.2.2/oras_1.2.2_linux_amd64.tar.gz | tar xz oras
+    echo "${{ secrets.RGSTR_PASSWORD }}" | ./oras login registry.example.com -u ci --password-stdin
+    ./oras push registry.example.com/team/app:${{ github.ref_name }} app-release.apk:application/vnd.android.package-archive
+```
+
+For LDAP/SSO accounts CI signs in with a CLI secret from the web admin
+(the same one as for `docker login`).
+
+Notes:
+
+- Artifacts are not container images: Trivy does not scan them (a push
+  queues no scan), and `docker pull` does not work on them — use
+  `oras pull`.
+- Immutable tags protect released versions from being overwritten, as
+  with images.
+- There is no Referrers API: `oras attach` is not supported — push files
+  as standalone artifacts.
+
 ## Vulnerability scanning
 
 With `RGSTR_SCAN_ENABLED=true` images are scanned with
@@ -686,7 +748,8 @@ pushed or cached, on demand ("Scan" on the image page), and again every
 `RGSTR_SCAN_INTERVAL` as the vulnerability database learns new
 vulnerabilities. The image page shows the findings (severity, package,
 installed and fixed versions, links); tags in the repository list show the
-worst severity.
+worst severity. OCI artifacts (files pushed with ORAS) are not images and
+are not scanned.
 
 A project can refuse pulls of vulnerable images (project settings →
 "Vulnerable images", e.g. "refuse pulls with critical vulnerabilities").

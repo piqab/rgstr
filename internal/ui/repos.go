@@ -216,10 +216,11 @@ func (h *Handler) handleDeleteRepo(w http.ResponseWriter, r *http.Request) {
 // ─── Manifest inspection ──────────────────────────────────────────────────────
 
 type descriptor struct {
-	MediaType string         `json:"mediaType"`
-	Digest    storage.Digest `json:"digest"`
-	Size      int64          `json:"size"`
-	Platform  *platformInfo  `json:"platform,omitempty"`
+	MediaType   string            `json:"mediaType"`
+	Digest      storage.Digest    `json:"digest"`
+	Size        int64             `json:"size"`
+	Platform    *platformInfo     `json:"platform,omitempty"`
+	Annotations map[string]string `json:"annotations,omitempty"`
 }
 
 type manifestDoc struct {

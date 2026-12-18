@@ -17,6 +17,7 @@
 - **Garbage collection** — периодическая очистка образов без тегов, их blob'ов и зависших сессий загрузки; не мешает идущему push
 - **Bearer token auth** — JWT (HS256) по Docker auth specification, Basic auth на токен-эндпоинте
 - **Pull-through кеш** — проекты-кеши Docker Hub, GHCR или любого реестра: без лимитов pull, быстрее CI, образы доступны, когда upstream лежит
+- **OCI-артефакты** — APK, бинарники и любые файлы рядом с образами (ORAS): версии в тегах, скачивание в веб-админке
 - **Сканирование уязвимостей** — встроенный Trivy: отчёты в веб-админке, запрет pull уязвимых образов по проекту
 - **Кластер (HA)** — несколько процессов на S3 и PostgreSQL принимают push и pull; падение любого не останавливает реестр
 - **Бэкапы в S3 или директорию** — по расписанию, на работающем реестре, с ротацией и восстановлением одной командой
@@ -679,6 +680,65 @@ server = "https://registry-1.docker.io"
   override_path = true
 ```
 
+## Хранение файлов (OCI-артефакты)
+
+Реестр хранит не только образы: любой файл — APK, бинарник, архив, датасет —
+можно запушить как OCI-артефакт через [ORAS](https://oras.land) и
+версионировать тегами, как образ. rgstr не проверяет структуру манифеста,
+поэтому артефакты работают как есть; одинаковые файлы хранятся один раз,
+тегированные артефакты не удаляет сборка мусора, квоты и правила доступа
+проекта действуют на них так же, как на образы.
+
+```bash
+# один раз: установить oras (https://oras.land/docs/installation) и войти
+oras login registry.example.com -u alice        # те же учётные данные, что для docker login
+
+# загрузка: файл становится слоем, имя файла сохраняется в манифесте
+oras push registry.example.com/team/app:1.0.0 app-release.apk:application/vnd.android.package-archive
+
+# несколько файлов одним артефактом
+oras push registry.example.com/team/tools:1.0 app.apk:application/vnd.android.package-archive tool.bin:application/octet-stream
+
+# скачивание
+oras pull registry.example.com/team/app:1.0.0
+```
+
+Часть после `:` — media type файла; `application/octet-stream` подходит
+любому бинарнику. Как забрать файл:
+
+- **CLI** — `oras pull` (выше) или запрос блоба с токеном:
+  `curl -H "Authorization: Bearer <токен>" -o app.apk
+  https://registry.example.com/v2/team/app/blobs/sha256:<digest>`.
+- **Веб-админка** — страница тега артефакта показывает таблицу «Файлы» с
+  кнопкой «Скачать» у каждого файла (имена берутся из аннотации
+  `org.opencontainers.image.title`, которую ставит ORAS).
+- **Прямая ссылка** — в публичном репозитории URL блоба
+  `https://registry.example.com/v2/team/app/blobs/sha256:<digest>` не
+  требует авторизации и открывается в браузере. Дайджест есть в исходном
+  манифесте на странице артефакта.
+
+Шаг для CI (GitHub Actions):
+
+```yaml
+- name: Push the APK to rgstr
+  run: |
+    curl -sL https://github.com/oras-project/oras/releases/download/v1.2.2/oras_1.2.2_linux_amd64.tar.gz | tar xz oras
+    echo "${{ secrets.RGSTR_PASSWORD }}" | ./oras login registry.example.com -u ci --password-stdin
+    ./oras push registry.example.com/team/app:${{ github.ref_name }} app-release.apk:application/vnd.android.package-archive
+```
+
+Для LDAP/SSO-аккаунтов CI входит с CLI-секретом из веб-админки (тем же, что
+для `docker login`).
+
+Нюансы:
+
+- Артефакты — не контейнерные образы: Trivy их не сканирует (push не
+  ставит скан в очередь), `docker pull` с ними не работает — нужен
+  `oras pull`.
+- Immutable-теги защищают выпущенные версии от перезаписи, как у образов.
+- Referrers API нет: `oras attach` не поддерживается — пушьте файлы
+  отдельными артефактами.
+
 ## Сканирование уязвимостей
 
 С `RGSTR_SCAN_ENABLED=true` образы сканируются
@@ -687,6 +747,8 @@ server = "https://registry-1.docker.io"
 `RGSTR_SCAN_INTERVAL` — база уязвимостей узнаёт новые. Страница образа
 показывает находки (уровень, пакет, установленная версия и версия с
 исправлением, ссылки), у тегов в списке репозиториев — худший уровень.
+OCI-артефакты (файлы, запушенные через ORAS) — не образы, они не
+сканируются.
 
 Проект может запрещать pull уязвимых образов (настройки проекта → «Уязвимые
 образы», например «Запрещать pull с критическими уязвимостями»). Клиент

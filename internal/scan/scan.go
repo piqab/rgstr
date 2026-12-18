@@ -208,8 +208,11 @@ func (s *Scanner) Enqueue(repo string, d storage.Digest) {
 			s.Enqueue(repo, child)
 		}
 	}
-	if isIndex(m) {
+	if IsIndex(m) {
 		return
+	}
+	if !IsImage(m) {
+		return // an OCI artifact (a file, a Helm chart, …), not an image
 	}
 	s.mu.Lock()
 	if s.queued[string(d)] {
@@ -228,7 +231,8 @@ func (s *Scanner) Enqueue(repo string, d storage.Digest) {
 	}
 }
 
-func isIndex(m *storage.Manifest) bool {
+// IsIndex reports whether m is a multi-platform index (manifest list).
+func IsIndex(m *storage.Manifest) bool {
 	if strings.Contains(m.ContentType, "index") || strings.Contains(m.ContentType, "manifest.list") {
 		return true
 	}
@@ -236,6 +240,26 @@ func isIndex(m *storage.Manifest) bool {
 		Manifests []json.RawMessage `json:"manifests"`
 	}
 	return json.Unmarshal(m.Content, &probe) == nil && len(probe.Manifests) > 0
+}
+
+// IsImage reports whether m is a container image manifest: its config has
+// an image config media type. OCI artifacts (files pushed with ORAS, Helm
+// charts) are not images — Trivy cannot scan them.
+func IsImage(m *storage.Manifest) bool {
+	var doc struct {
+		Config struct {
+			MediaType string `json:"mediaType"`
+		} `json:"config"`
+	}
+	if json.Unmarshal(m.Content, &doc) != nil {
+		return false
+	}
+	switch doc.Config.MediaType {
+	case "application/vnd.docker.container.image.v1+json",
+		"application/vnd.oci.image.config.v1+json":
+		return true
+	}
+	return false
 }
 
 // children lists the platform manifests of an index.
@@ -299,7 +323,7 @@ func (s *Scanner) ImageSummary(repo string, d storage.Digest) *Summary {
 		return nil
 	}
 	m, err := s.store.GetManifest(repo, string(d))
-	if err != nil || !isIndex(m) {
+	if err != nil || !IsIndex(m) {
 		return s.Summary(d)
 	}
 	var out *Summary
