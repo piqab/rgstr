@@ -105,4 +105,8 @@ jobs:
           [ "$critical" -gt 0 ] || { echo "no critical vulnerabilities found in alpine:3.10"; exit 1; }
           docker rmi localhost:5000/team/old:3.10 alpine:3.10
           if docker pull localhost:5000/team/old:3.10 2>pull.err; then echo "the policy did not refuse the pull"; exit 1; fi
-          grep -q vulnerabilities pull.err && echo "pull refused: $(cat pull.err)"
+          # Docker's stderr may not carry the registry's 403 message, so
+          # verify the refusal and its reason against the registry API.
+          code=$(curl -s -o deny.json -w '%{http_code}' localhost:5000/v2/team/old/manifests/3.10)
+          [ "$code" = 403 ] || { echo "manifest request: $code"; cat deny.json; exit 1; }
+          grep -q vulnerabilities deny.json && echo "pull refused: $(cat deny.json)"
