@@ -220,21 +220,18 @@ func (d *DB) notify(name string) {
 }
 
 // listen receives change notifications until ctx ends, reconnecting with
-// backoff; after a reconnect every document is reloaded (changes may have
-// been missed meanwhile).
+// backoff; after connecting (first or reconnect) every document is
+// reloaded — changes may have been missed before the subscription.
 func (d *DB) listen(ctx context.Context) {
 	defer close(d.done)
 	backoff := time.Second
-	first := true
 	for ctx.Err() == nil {
 		conn, err := d.pool.Acquire(ctx)
 		if err == nil {
 			_, err = conn.Exec(ctx, "LISTEN "+notifyChannel)
 			if err == nil {
-				if !first {
-					d.notify("")
-				}
-				first, backoff = false, time.Second
+				d.notify("")
+				backoff = time.Second
 				for {
 					n, werr := conn.Conn().WaitForNotification(ctx)
 					if werr != nil {

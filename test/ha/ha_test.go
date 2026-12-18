@@ -288,8 +288,18 @@ func sharedState(t *testing.T, c *cluster, user string) {
 	if err != nil || resp.StatusCode != 204 {
 		t.Fatalf("create user on node 0: %v %s", err, b)
 	}
-	// Signed in on node 1 right away.
-	tok := uiToken(t, c, 1, user, "carol-Passw0rd")
+	// Sign in on node 1: the new user reaches it through the database
+	// change notification, which can lag behind the create on node 0.
+	var tok string
+	for deadline := time.Now().Add(3 * time.Second); tok == "" && time.Now().Before(deadline); {
+		tok, _ = signIn(c, 1, user, "carol-Passw0rd")
+		if tok == "" {
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	if tok == "" {
+		t.Fatalf("sign-in of %s on node 1 failed after retries", user)
+	}
 	// Signed out on node 2 ends the session on node 0.
 	req, _ := http.NewRequest("POST", c.url(2)+"/ui/api/logout", nil)
 	req.Header.Set("Authorization", "Bearer "+tok)
@@ -312,18 +322,26 @@ func sharedState(t *testing.T, c *cluster, user string) {
 }
 
 func uiToken(t *testing.T, c *cluster, node int, user, pw string) string {
+	t.Helper()
+	tok, status := signIn(c, node, user, pw)
+	if tok == "" {
+		t.Fatalf("sign-in of %s on node %d failed: %d", user, node, status)
+	}
+	return tok
+}
+
+// signIn attempts a web sign-in without failing the test; status is 0 on
+// a transport error.
+func signIn(c *cluster, node int, user, pw string) (string, int) {
 	resp, err := http.Post(c.url(node)+"/ui/api/login", "application/json",
 		bytes.NewReader(mustJSON(map[string]string{"username": user, "password": pw})))
 	if err != nil {
-		t.Fatal(err)
+		return "", 0
 	}
 	defer resp.Body.Close()
 	var body struct{ Token string }
 	json.NewDecoder(resp.Body).Decode(&body)
-	if body.Token == "" {
-		t.Fatalf("sign-in of %s on node %d failed: %d", user, node, resp.StatusCode)
-	}
-	return body.Token
+	return body.Token, resp.StatusCode
 }
 
 // push uploads a random layer in up to three chunks, each to a different
